@@ -315,9 +315,8 @@ static inline bool JS_VALUE_IS_NAN(JSValue v)
 #else /* !JS_NAN_BOXING */
 
 typedef union JSValueUnion {
-    /* JS_MKVAL() writes all 64 bits even though only 32 are needed:
-       leaving the upper half uninitialized makes GCC 14+ generate much
-       slower code on x86-64 */
+    // leaving the upper 32 bits uninitialized makes GCC 14+ generate much
+    // slower code on x86-64
     uint64_t uint64;
     double float64;
     void *ptr;
@@ -477,6 +476,34 @@ typedef struct JSMallocFunctions {
     size_t (*js_malloc_usable_size)(const void *ptr);
 } JSMallocFunctions;
 
+// Fills |buf| with |len| random bytes. Returns zero on success, non-zero
+// on failure. The bytes seed hash tables and Math.random(); they should
+// be unpredictable unless reproducible runs are wanted.
+typedef int JSRandomBytesFunc(void *opaque, uint8_t *buf, size_t len);
+
+// Returns the current time in nanoseconds.
+typedef int64_t JSClockFunc(void *opaque);
+
+// Returns the difference in minutes between UTC and local time at |time|,
+// in milliseconds since the Unix epoch. Positive west of UTC, like
+// Date.prototype.getTimezoneOffset(): UTC+2 is -120.
+typedef int JSTimezoneOffsetFunc(void *opaque, int64_t time);
+
+#define JS_RUNTIME_OPTIONS_VERSION 1
+
+typedef struct JSRuntimeOptions {
+    int version;
+    const JSMallocFunctions *malloc_functions;  // NULL == default allocator
+    void *malloc_opaque;
+    JSRandomBytesFunc *random_bytes;            // NULL == OS entropy source
+    void *random_opaque;
+    JSClockFunc *realtime_clock;                // ns since Unix epoch; NULL == OS clock
+    JSClockFunc *monotonic_clock;               // ns, any origin; NULL == OS clock
+    JSTimezoneOffsetFunc *timezone_offset;      // NULL == OS time zone
+    void *clock_opaque;                         // passed to the three above
+    // can add new fields in ABI-compatible manner by incrementing JS_RUNTIME_OPTIONS_VERSION
+} JSRuntimeOptions;
+
 // Debug trace system: the debug output will be produced to the dump stream (currently
 // stdout) if dumps are enabled and JS_SetDumpFlags is invoked with the corresponding
 // bit set.
@@ -523,6 +550,9 @@ JS_EXTERN void JS_SetMaxStackSize(JSRuntime *rt, size_t stack_size);
    used to check stack overflow. */
 JS_EXTERN void JS_UpdateStackTop(JSRuntime *rt);
 JS_EXTERN JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque);
+// |options| can be NULL. Returns NULL when the version of |options| is not
+// JS_RUNTIME_OPTIONS_VERSION, and when no random bytes can be obtained.
+JS_EXTERN JSRuntime *JS_NewRuntime3(const JSRuntimeOptions *options);
 JS_EXTERN void JS_FreeRuntime(JSRuntime *rt);
 JS_EXTERN void *JS_GetRuntimeOpaque(JSRuntime *rt);
 JS_EXTERN void JS_SetRuntimeOpaque(JSRuntime *rt, void *opaque);
@@ -531,6 +561,7 @@ JS_EXTERN int JS_AddRuntimeFinalizer(JSRuntime *rt,
 typedef void JS_MarkFunc(JSRuntime *rt, JSGCObjectHeader *gp);
 JS_EXTERN void JS_MarkValue(JSRuntime *rt, JSValueConst val,
                             JS_MarkFunc *mark_func);
+// not re-entrant, don't call from class finalizers
 JS_EXTERN void JS_RunGC(JSRuntime *rt);
 JS_EXTERN bool JS_IsLiveObject(JSRuntime *rt, JSValueConst obj);
 
@@ -902,11 +933,14 @@ JS_EXTERN JSValue JS_NewStringUTF16(JSContext *ctx, const uint16_t *buf,
 JS_EXTERN JSValue JS_NewAtomString(JSContext *ctx, const char *str);
 JS_EXTERN JSValue JS_ToString(JSContext *ctx, JSValueConst val);
 JS_EXTERN JSValue JS_ToPropertyKey(JSContext *ctx, JSValueConst val);
+// returns WTF-8 or CESU-8
 JS_EXTERN const char *JS_ToCStringLen2(JSContext *ctx, size_t *plen, JSValueConst val1, bool cesu8);
+// returns WTF-8
 static inline const char *JS_ToCStringLen(JSContext *ctx, size_t *plen, JSValueConst val1)
 {
     return JS_ToCStringLen2(ctx, plen, val1, 0);
 }
+// returns WTF-8
 static inline const char *JS_ToCString(JSContext *ctx, JSValueConst val1)
 {
     return JS_ToCStringLen2(ctx, NULL, val1, 0);
@@ -1078,20 +1112,14 @@ JS_EXTERN JSValue JS_ParseJSON(JSContext *ctx, const char *buf, size_t buf_len,
 JS_EXTERN JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
                                    JSValueConst replacer, JSValueConst space0);
 
-/* Manages the backing memory of an externally created ArrayBuffer.
-   When 'size' is zero, 'ptr' must be freed and NULL returned. Otherwise the
-   block must be resized to 'size' bytes and the new pointer returned, or NULL
-   if that is not possible, indicating a memory error, in which case 'ptr' must
-   stay valid and the ArrayBuffer keeps its current size. */
+// frees 'ptr' and returns NULL if 'size' is zero, else resizes the block;
+// on failure, returns NULL and 'ptr' stays valid
 typedef void *JSReallocArrayBufferDataFunc(JSRuntime *rt, void *opaque,
                                            void *ptr, size_t size);
-/* Creates an ArrayBuffer backed by 'buf'. Pass a zero 'max_len' for a regular,
-   fixed length ArrayBuffer; a non-zero 'max_len' makes it resizable and is its
-   maxByteLength. 'realloc_func' may be NULL if the memory must not be managed
-   by quickjs at all; such an ArrayBuffer can neither be resized nor
-   transferred to a different length. It is required for resizable
-   ArrayBuffers, except for SharedArrayBuffers: those commit their maximum size
-   upfront and therefore need 'buf' to be at least 'max_len' bytes big. */
+// resizable if 'max_len' > 0. Without 'realloc_func', quickjs doesn't
+// manage 'buf' and the ArrayBuffer can't be resized or transferred to a
+// different length. Resizable ArrayBuffers need 'realloc_func', resizable
+// SharedArrayBuffers don't but their 'buf' must be 'max_len' bytes big.
 JS_EXTERN JSValue JS_NewArrayBuffer(JSContext *ctx, uint8_t *buf, size_t len,
                                     size_t max_len,
                                     JSReallocArrayBufferDataFunc *realloc_func,
@@ -1187,6 +1215,43 @@ typedef void JSHostPromiseRejectionTracker(JSContext *ctx, JSValueConst promise,
                                            JSValueConst reason,
                                            bool is_handled, void *opaque);
 JS_EXTERN void JS_SetHostPromiseRejectionTracker(JSRuntime *rt, JSHostPromiseRejectionTracker *cb, void *opaque);
+
+// Hooks for eval(), Function(), AsyncFunction(), GeneratorFunction() and
+// AsyncGeneratorFunction(), as described in the TC39 dynamic code brand
+// checks proposal. They are not called for JS_Eval() and other C APIs.
+typedef enum JSCompileType {
+    JS_COMPILE_DIRECT_EVAL,
+    JS_COMPILE_INDIRECT_EVAL,
+    JS_COMPILE_FUNCTION,
+} JSCompileType;
+
+typedef struct JSCompileInfo {
+    JSCompileType type;
+    JSValueConst code_string;    // source text that is about to be compiled
+    JSValueConst body_string;    // same as code_string for eval
+    JSValueConst body_arg;       // value passed to eval or last argument
+    int param_count;             // always zero for eval
+    JSValueConst *param_strings; // parameters, as strings
+    JSValueConst *param_args;    // parameters, as passed
+} JSCompileInfo;
+
+typedef struct JSDynamicCodeHooks {
+    // Called when eval() or a Function constructor gets an object.
+    // Return a string with the code to compile, JS_UNDEFINED to
+    // treat |obj| like a non-code value, or JS_EXCEPTION.
+    // May be NULL.
+    JSValue (*get_code_for_eval)(JSContext *ctx, JSValueConst obj,
+                                 void *opaque);
+    // Called before a string is compiled. Return 0 to allow it,
+    // or -1 with a pending exception to refuse it. May be NULL.
+    int (*ensure_can_compile)(JSContext *ctx, const JSCompileInfo *info,
+                              void *opaque);
+} JSDynamicCodeHooks;
+
+// |hooks| is copied, NULL removes the hooks
+JS_EXTERN void JS_SetDynamicCodeHooks(JSRuntime *rt,
+                                      const JSDynamicCodeHooks *hooks,
+                                      void *opaque);
 
 /* return != 0 if the JS code needs to be interrupted */
 typedef int JSInterruptHandler(JSContext *ctx, void *opaque);
@@ -1310,16 +1375,11 @@ JS_EXTERN uint8_t *JS_WriteObject(JSContext *ctx, size_t *psize, JSValueConst ob
 JS_EXTERN uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
                                    int flags, JSSABTab *psab_tab);
 
-/* WARNING: only enable JS_READ_OBJ_BYTECODE on input from a trusted
-   writer. The bytecode format is not designed to resist a hostile
-   producer; loading adversarial bytecode can lead to memory corruption. */
 #define JS_READ_OBJ_BYTECODE  (1 << 0) /* allow function/module */
-#define JS_READ_OBJ_ROM_DATA  (0)      /* avoid duplicating 'buf' data (obsolete, broken by ICs) */
-/* WARNING: serialized SharedArrayBuffers carry a literal host pointer in
-   the blob; only enable JS_READ_OBJ_SAB on input produced by a trusted
-   writer in the same process (e.g. another Worker on the same runtime). */
+#define JS_READ_OBJ_ROM_DATA  (1 << 1) /* run bytecode from 'buf' if possible, keep it alive */
 #define JS_READ_OBJ_SAB       (1 << 2) /* allow SharedArrayBuffer */
 #define JS_READ_OBJ_REFERENCE (1 << 3) /* allow object references */
+// IMPORTANT: don't pass untrusted input to JS_ReadObject or JS_ReadObject2
 JS_EXTERN JSValue JS_ReadObject(JSContext *ctx, const uint8_t *buf, size_t buf_len, int flags);
 JS_EXTERN JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
                                  int flags, JSSABTab *psab_tab);
@@ -1498,7 +1558,7 @@ JS_EXTERN int JS_SetModuleExportList(JSContext *ctx, JSModuleDef *m,
 /* Version */
 
 #define QJS_VERSION_MAJOR 0
-#define QJS_VERSION_MINOR 18
+#define QJS_VERSION_MINOR 19
 #define QJS_VERSION_PATCH 0
 #define QJS_VERSION_SUFFIX ""
 

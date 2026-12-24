@@ -1,7 +1,7 @@
 project(
   'quickjs-ng',
   'c',
-  version: '0.18.0',
+  version: '0.19.0',
   default_options: [
     'c_std=gnu11,c11',
     'warning_level=3',
@@ -167,6 +167,10 @@ endif
 
 if not qjs_parser
   qjs_c_args += ['-DQJS_DISABLE_PARSER']
+endif
+
+if not get_option('os_clock')
+  qjs_c_args += ['-DQJS_DISABLE_OS_CLOCK']
 endif
 
 qjs_lib = library(
