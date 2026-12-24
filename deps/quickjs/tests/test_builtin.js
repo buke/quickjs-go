@@ -156,6 +156,20 @@ function test_function()
     g = constructor1.bind(null, 1);
     r = new g();
     assert(r.x, 1);
+
+    // a callable proxy stays callable after revoke, so toString works
+    var native = "function () {\n    [native code]\n}";
+    g = Proxy.revocable(function f() {}, {});
+    g.revoke();
+    assert(Function.prototype.toString.call(g.proxy), native);
+    // and it does not read "name" through the proxy
+    var keys = [];
+    g = new Proxy(function f() {}, {
+        get(t, k) { keys.push(k); return Reflect.get(t, k); }
+    });
+    assert(Function.prototype.toString.call(g), native);
+    assert(keys.length, 0);
+    assertThrows(TypeError, () => Function.prototype.toString.call(new Proxy({}, {})));
 }
 
 function test()
@@ -328,6 +342,27 @@ function test_string()
     assert("aaa".indexOf("", 3), 3);
     assert("aaa".indexOf("", 4), 3);
     assert("aaa".indexOf("", Infinity), 3);
+
+    // mixed 8-bit/16-bit haystack and needle
+    assert("abcabc".indexOf("cā"), -1);
+    assert("abācabāc".indexOf("bāc", 2), 5);
+    assert("abācabāc".indexOf("bc"), -1);
+    assert("xéāy".indexOf("é"), 1);
+    assert("a\u{1F600}b".indexOf("\u{1F600}"), 1);
+    assert("a\u{1F600}b".indexOf("\uDE00"), 2);
+    assert("\uD83D😀".indexOf("😀"), 1);
+    assert("aab".indexOf("ab", 1), 1);
+    assert("aab".indexOf("ab", 2), -1);
+    assert("aab".indexOf("aabā"), -1);
+    assert("abc".includes("cā"), false);
+    assert("abāc".includes("āc"), true);
+    assert("abāc".includes("āc", 3), false);
+    assert("aab".includes("ab", 1), true);
+    assert("aab".includes("", 3), true);
+    assert("aab".includes("", 9), true);
+    assert("abc".startsWith("bā", 1), false);
+    assert("abā".startsWith("bā", 1), true);
+    assert("abā".endsWith("bā"), true);
 
     assert("aaa".lastIndexOf("a"), 2);
     assert("aaa".lastIndexOf("a", NaN), 2);
@@ -690,6 +725,13 @@ function test_typed_array()
     assert(ex instanceof TypeError);
     assert("ArrayBuffer is detached", ex.message);
 
+    // https://github.com/quickjs-ng/quickjs/issues/1729
+    var buffer = new ArrayBuffer(8, {maxByteLength: 16});
+    assertThrows(RangeError, () => buffer.transfer(17));
+    assertThrows(RangeError, () => buffer.transfer(Number.MAX_SAFE_INTEGER));
+    assert(buffer.detached, false);
+    assert(buffer.byteLength, 8);
+
     var buffer = new ArrayBuffer(2);
     var ta = new Uint16Array(buffer);
     var desc = Object.getOwnPropertyDescriptor(ta, "0");
@@ -881,6 +923,21 @@ function test_date()
     assert(new Date("2024 Apr 7 2:00 PM").toLocaleString(), "04/07/2024, 02:00:00 PM");
     assert(new Date("2024 Apr 7 11:00 PM").toLocaleString(), "04/07/2024, 11:00:00 PM");
     assert(new Date("2024 Apr 7 12:00 PM").toLocaleString(), "04/07/2024, 12:00:00 PM");
+
+    /* a non-finite argument makes the time value NaN */
+    a = new Date(0);
+    assert(a.setHours(NaN), NaN);
+    assert(a.getTime(), NaN);
+    a = new Date(0);
+    assert(a.setUTCMonth(0, Infinity), NaN);
+    assert(a.getTime(), NaN);
+    a = new Date(0);
+    assert(a.setMilliseconds(-Infinity), NaN);
+    assert(a.getTime(), NaN);
+    /* an invalid date stays invalid */
+    a = new Date(NaN);
+    assert(a.setHours(1), NaN);
+    assert(a.getTime(), NaN);
 }
 
 function test_regexp()
